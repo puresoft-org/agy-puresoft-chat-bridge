@@ -245,7 +245,10 @@ function renderSnapshot(snap: BridgeSnapshot, syncInputs = false): void {
   el('#dataDirHint').textContent = snap.dataDir
 
   const cliBadge = el('#cliBadge')
-  cliBadge.textContent = snap.agyCliAvailable ? 'agy CLI 就绪' : 'agy CLI 不可用'
+  const isDesktop = snap.driver === 'desktop-agentapi'
+  cliBadge.textContent = snap.agyCliAvailable
+    ? (isDesktop ? '桌面实时会话就绪' : 'agy CLI 就绪')
+    : '投递通道不可用'
   cliBadge.className = `pill ${snap.agyCliAvailable ? 'ok' : 'err'}`
   cliBadge.title = snap.agyCliDetail
 
@@ -334,13 +337,17 @@ function renderBots(bots: BotRuntimeStatus[]): void {
 
     const meta = make('div', 'bot-meta')
     meta.append(
-      make('span', '', `路由：${bot.defaultMode === 'home' ? '共享主会话' : '每会话独立'}`),
-      make('span', '', `权限：${bot.permissionMode ?? 'default'}`),
-      make('span', '', `流式：${bot.streamReplies === false ? '关' : '开'}`),
-      make('span', '', `已绑定会话：${bot.boundRouteCount}`),
+      make('span', '', `路由：${bot.defaultMode === 'home' ? '共享桌面主会话' : '每会话独立'}`),
+      make('span', '', `已绑定路由：${bot.boundRouteCount}`),
     )
+    if (bot.defaultMode === 'home') {
+      const homeText = bot.homeConversationTitle
+        ? `${bot.homeConversationTitle} (${bot.homeConversationId?.slice(0, 8)})`
+        : (bot.homeConversationId ? bot.homeConversationId.slice(0, 12) : '待首条消息自动创建')
+      meta.append(make('span', '', `桌面主会话：${homeText}`))
+    }
     if (bot.workspace) meta.append(make('span', '', `工作区：${bot.workspace}`))
-    if (bot.agent) meta.append(make('span', '', `Agent：${bot.agent}`))
+    if (bot.agent) meta.append(make('span', '', `Profile/Agent：${bot.agent}`))
     if (bot.model) meta.append(make('span', '', `模型：${bot.model}`))
 
     const tokenBar = make('div', 'token-bar')
@@ -417,6 +424,49 @@ function renderLogs(snap: BridgeSnapshot): void {
   }))
 }
 
+function populateHomeConvSelect(selectedId?: string): void {
+  const select = el<HTMLSelectElement>('#botHomeConvSelect')
+  const customWrap = el('#botHomeConvCustomWrap')
+  const customInput = el<HTMLInputElement>('#botHomeConvCustom')
+  const convs = latestSnapshot?.desktopConversations ?? []
+
+  const autoOpt = make('option', '', '自动新建专属桌面会话（首次收到消息时自动创建）')
+  autoOpt.value = ''
+  const options: HTMLOptionElement[] = [autoOpt]
+
+  let matched = !selectedId
+  for (const conv of convs) {
+    const opt = make('option', '', `${conv.title} (${conv.id.slice(0, 8)})`)
+    opt.value = conv.id
+    if (selectedId && conv.id === selectedId) matched = true
+    options.push(opt)
+  }
+
+  const customOpt = make('option', '', '手动填写其他桌面会话 ID…')
+  customOpt.value = '__custom__'
+  options.push(customOpt)
+
+  select.replaceChildren(...options)
+  if (!selectedId) {
+    select.value = ''
+    customWrap.hidden = true
+    customInput.value = ''
+  } else if (matched) {
+    select.value = selectedId
+    customWrap.hidden = true
+    customInput.value = ''
+  } else {
+    select.value = '__custom__'
+    customWrap.hidden = false
+    customInput.value = selectedId
+  }
+
+  select.onchange = () => {
+    customWrap.hidden = select.value !== '__custom__'
+    if (!customWrap.hidden) customInput.focus()
+  }
+}
+
 function openBotDialog(existing?: BotMapping): void {
   const dialog = el<HTMLDialogElement>('#botDialog')
   editingBotId = existing ? existing.id : null
@@ -427,7 +477,8 @@ function openBotDialog(existing?: BotMapping): void {
   idInput.readOnly = Boolean(existing)
 
   el<HTMLInputElement>('#botName').value = existing?.name ?? ''
-  el<HTMLSelectElement>('#botMode').value = existing?.defaultMode ?? 'dedicated'
+  el<HTMLSelectElement>('#botMode').value = existing?.defaultMode ?? 'home'
+  populateHomeConvSelect(existing?.homeConversationId)
   el<HTMLSelectElement>('#botPerm').value = existing?.permissionMode ?? 'default'
   el<HTMLInputElement>('#botWorkspace').value = existing?.workspace ?? ''
   el<HTMLInputElement>('#botAgent').value = existing?.agent ?? ''
@@ -573,10 +624,16 @@ async function submitBotMapping(): Promise<void> {
   const submitBtn = el<HTMLButtonElement>('#submitBotBtn')
   submitBtn.disabled = true
   try {
+    const selHome = el<HTMLSelectElement>('#botHomeConvSelect').value
+    const resolvedHomeConvId = selHome === '__custom__'
+      ? el<HTMLInputElement>('#botHomeConvCustom').value.trim()
+      : selHome.trim()
+
     const nextBot: BotMapping = {
       id: el<HTMLInputElement>('#botId').value.trim(),
       name: el<HTMLInputElement>('#botName').value.trim(),
       defaultMode: el<HTMLSelectElement>('#botMode').value as BotRoutingMode,
+      ...(resolvedHomeConvId ? { homeConversationId: resolvedHomeConvId } : {}),
       permissionMode: el<HTMLSelectElement>('#botPerm').value as BotPermissionMode,
       workspace: el<HTMLInputElement>('#botWorkspace').value.trim() || undefined,
       agent: el<HTMLInputElement>('#botAgent').value.trim() || undefined,

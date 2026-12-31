@@ -10,6 +10,7 @@ import { McpBridgeServer } from '../src/mcp-server.ts'
 import { SecureDataStore } from '../src/secure-store.ts'
 import {
   AGY_UI_EXTENSION_ID,
+  BRIDGE_REPLY_TOOL,
   BRIDGE_STATUS_TOOL,
   GET_SNAPSHOT_TOOL,
   MCP_APPS_EXTENSION_ID,
@@ -75,7 +76,8 @@ test('McpBridgeServer exposes open_bridge + bridge_status + app-only tools to UI
     assert.equal(openBridge.title, PANEL_TITLE)
     assert.equal(openBridge._meta?.[AGY_UI_EXTENSION_ID]?.entrypoints?.[0]?.title, 'Puresoft Bot')
     assert.ok(uiTools.some(t => t.name === BRIDGE_STATUS_TOOL))
-    const appOnly = uiTools.filter(t => t.name !== OPEN_BRIDGE_TOOL && t.name !== BRIDGE_STATUS_TOOL)
+    assert.ok(uiTools.some(t => t.name === BRIDGE_REPLY_TOOL))
+    const appOnly = uiTools.filter(t => ![OPEN_BRIDGE_TOOL, BRIDGE_STATUS_TOOL, BRIDGE_REPLY_TOOL].includes(t.name))
     assert.equal(appOnly.length, 7)
     for (const t of appOnly) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'])
@@ -133,7 +135,7 @@ test('McpBridgeServer exposes open_bridge + bridge_status + app-only tools to UI
     const cliTools = ((await server.handleMessage({ jsonrpc: '2.0', id: 7, method: 'tools/list' })) as JsonRpcSuccess).result as {
       tools: Array<{ name: string }>
     }
-    assert.deepEqual(cliTools.tools.map(t => t.name), [OPEN_BRIDGE_TOOL, BRIDGE_STATUS_TOOL])
+    assert.deepEqual(cliTools.tools.map(t => t.name), [OPEN_BRIDGE_TOOL, BRIDGE_STATUS_TOOL, BRIDGE_REPLY_TOOL])
   } finally {
     await server.close()
     await rm(dir, { recursive: true, force: true })

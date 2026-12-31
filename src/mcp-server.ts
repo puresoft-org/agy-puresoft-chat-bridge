@@ -3,6 +3,7 @@ import type { SecureDataStore } from './secure-store.ts'
 import { BridgeError } from './settings.ts'
 import {
   AGY_UI_EXTENSION_ID,
+  BRIDGE_REPLY_TOOL,
   BRIDGE_STATUS_TOOL,
   DELETE_TOKEN_TOOL,
   EVENTS_RESOURCE_URI,
@@ -66,17 +67,20 @@ function formatSnapshotSummary(snap: BridgeSnapshot): string {
   const panelTitle = resolveEffectivePanelTitle(snap.config)
   const connectedCount = snap.bots.filter(b => b.state === 'connected').length
   const lines = [
-    `${panelTitle} 服务运行中（模式：${snap.mode}，PID：${snap.daemonPid}）`,
+    `${panelTitle} 服务运行中（模式：${snap.mode}，引擎：${snap.driver === 'desktop-agentapi' ? 'Antigravity 桌面实时会话 (agentapi)' : 'Antigravity CLI'}，PID：${snap.daemonPid}）`,
     `- 服务器地址：${snap.config.serverUrl}`,
-    `- Antigravity CLI：${snap.agyCliAvailable ? `可用 (${snap.agyCliPath})` : `不可用 (${snap.agyCliDetail})`}`,
-    `- 白名单管理员：${snap.allowedList.length ? snap.allowedList.join(', ') : '未配置'}${snap.config.allowAllGroupMembers ? '（已开启群成员 @ 受限问答）' : ''}`,
+    `- 投递通道：${snap.agyCliAvailable ? `就绪 (${snap.agyCliDetail})` : `不可用 (${snap.agyCliDetail})`}`,
+    `- 白名单管理员：${snap.allowedList.length ? snap.allowedList.join(', ') : '未配置'}${snap.config.allowAllGroupMembers ? '（已开启群成员 @ 问答）' : ''}`,
     `- Bot 映射：共 ${snap.bots.length} 个（在线 ${connectedCount} 个）`,
   ]
   for (const bot of snap.bots) {
     const tag = bot.botUsername ? ` @${bot.botUsername}` : ''
     const remoteName = bot.botDisplayName && bot.botDisplayName !== bot.name ? ` · Puresoft 昵称：${bot.botDisplayName}` : ''
+    const homeDesc = bot.defaultMode === 'home'
+      ? ` · 主会话：${bot.homeConversationTitle ? `${bot.homeConversationTitle} (${bot.homeConversationId?.slice(0, 8)})` : (bot.homeConversationId || '首次收到消息自动创建')}`
+      : ''
     lines.push(
-      `  • ${bot.name} (${bot.id}${tag}${remoteName}) — 状态：${bot.state}，模式：${bot.defaultMode}，进行中问答：${bot.activeTurns}，已绑定会话：${bot.boundRouteCount}`,
+      `  • ${bot.name} (${bot.id}${tag}${remoteName}) — 状态：${bot.state}，模式：${bot.defaultMode}${homeDesc}，进行中问答：${bot.activeTurns}，已绑定路由：${bot.boundRouteCount}`,
     )
   }
   lines.push(`提示：请在 Antigravity 右侧边栏或 Plugins 全屏视图的「${panelTitle}」面板中配置 Bot Token（psb_...）与自定义名称，切勿将密钥发到对话中。`)
@@ -378,18 +382,50 @@ export class McpBridgeServer {
           const statusTool = {
             name: BRIDGE_STATUS_TOOL,
             title: `查看 ${activeTitle} 状态`,
-            description: '只读查询本地 Puresoft Bot 守护进程状态、已配置 Bot 连接情况、会话路由计数与最近脱敏日志。',
+            description: '只读查询本地 Puresoft Bot 守护进程状态、已配置 Bot 连接情况、绑定桌面主会话与最近脱敏日志。',
             inputSchema: { type: 'object', properties: {}, additionalProperties: false },
           }
 
+          const replyTool = {
+            name: BRIDGE_REPLY_TOOL,
+            title: '回复 Puresoft 聊天回执',
+            description:
+              '将当前 Antigravity 桌面会话的回答发回 Puresoft 聊天会话（对应 [Puresoft Chat 来源] 中的 回执 ID / ticketId）。当 body 超过 120 字时请提供不超过 120 字的 summary 折叠摘要；异步任务可先调用一次报告进展，完成后再用同一 ticketId 发送最终结果。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                ticketId: {
+                  type: 'string',
+                  description: '[Puresoft Chat 来源] 头部标注的回执 ID（如 tkt_...）',
+                },
+                body: {
+                  type: 'string',
+                  description: '发送回 Puresoft 聊天的 Markdown 回复正文',
+                },
+                summary: {
+                  type: 'string',
+                  description: '可选：正文超过 120 字时的精炼折叠摘要（<= 120 字）',
+                },
+                files: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '可选：保存在本次问题专用 reply/ 目录中的回传图片文件名列表',
+                },
+              },
+              required: ['ticketId', 'body'],
+              additionalProperties: false,
+            },
+          }
+
           if (!this.clientSupportsUi) {
-            return jsonRpcOk(id, { tools: [openTool, statusTool] })
+            return jsonRpcOk(id, { tools: [openTool, statusTool, replyTool] })
           }
 
           return jsonRpcOk(id, {
             tools: [
               openTool,
               statusTool,
+              replyTool,
               {
                 name: GET_SNAPSHOT_TOOL,
                 description: 'Internal UI RPC: fetch full bridge snapshot',
@@ -487,6 +523,42 @@ export class McpBridgeServer {
                 content: [{
                   type: 'text',
                   text: `读取 Puresoft Bot 桥接状态失败：${error instanceof Error ? error.message : String(error)}`,
+                }],
+              })
+            }
+          }
+
+          if (name === BRIDGE_REPLY_TOOL) {
+            const ticketId = typeof args.ticketId === 'string' ? args.ticketId.trim() : ''
+            const body = typeof args.body === 'string' ? args.body : ''
+            const summary = typeof args.summary === 'string' ? args.summary : undefined
+            const files = Array.isArray(args.files) ? args.files.map(String) : undefined
+            if (!ticketId || (!body.trim() && !files?.length)) {
+              return jsonRpcOk(id, {
+                isError: true,
+                content: [{ type: 'text', text: 'bridge_reply 参数缺失：必须提供有效的 ticketId 和非空 body（或 files）' }],
+              })
+            }
+            try {
+              const res = await this.backend.deliverReply({
+                ticketId,
+                body,
+                ...(summary !== undefined ? { summary } : {}),
+                ...(files !== undefined ? { files } : {}),
+              })
+              return jsonRpcOk(id, {
+                content: [{
+                  type: 'text',
+                  text: `已将回执 ${ticketId} 发送至 Puresoft 会话（文本分段：${res.deliveredParts}，上传图片：${res.uploadedImages}）。在 10 分钟宽限期内如有异步后续结果，仍可使用同一 ticketId 再次调用 bridge_reply。`,
+                }],
+                structuredContent: { ok: true, ticketId, ...res },
+              })
+            } catch (error) {
+              return jsonRpcOk(id, {
+                isError: true,
+                content: [{
+                  type: 'text',
+                  text: `发送 Puresoft 回执失败：${error instanceof Error ? error.message : String(error)}`,
                 }],
               })
             }

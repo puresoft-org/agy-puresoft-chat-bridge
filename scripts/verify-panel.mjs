@@ -37,19 +37,25 @@ const state = {
 
 function buildSnapshot() {
   const allowedList = state.config.allowedUsernames.split(',').map(s => s.trim()).filter(Boolean)
+  const desktopConversations = [
+    { id: '9cdbb464-e496-42ff-a99c-e7da4b5fbc37', title: '豆包桌面主工作台', runState: 'RUN_STATE_IDLE' },
+  ]
   return {
     mode: 'daemon',
+    isSidecar: true,
+    driver: 'desktop-agentapi',
     daemonPid: 4242,
     startedAt: '2026-12-31T10:00:00.000Z',
     buildVersion: '1.0.0',
     buildHash: 'test',
     buildTime: 1,
     dataDir: 'C:\\Users\\test\\.gemini\\antigravity\\plugin-data\\puresoft-chat-bridge',
-    agyCliPath: 'agy',
+    agyCliPath: 'agentapi',
     agyCliAvailable: true,
-    agyCliDetail: 'agy',
+    agyCliDetail: 'Antigravity Desktop 实时会话 (agentapi)',
     config: structuredClone(state.config),
     allowedList,
+    desktopConversations,
     bots: state.config.botMappings.map(m => ({
       ...m,
       tokenSet: state.tokens.has(m.id),
@@ -57,7 +63,8 @@ function buildSnapshot() {
       botUsername: state.tokens.has(m.id) ? m.id + '_bot' : undefined,
       activeTurns: 0,
       boundRouteCount: 2,
-      homeConversationId: null,
+      homeConversationId: m.homeConversationId,
+      homeConversationTitle: desktopConversations.find(c => c.id === m.homeConversationId)?.title,
     })),
     logs: [...state.logs],
     eventCursor: cursor,
@@ -181,7 +188,7 @@ try {
   const app = page.frameLocator('iframe')
   await app.getByText('守护进程 PID 4242').waitFor()
   assert.equal(await app.locator('#panelHeading').textContent(), 'Puresoft Bot')
-  assert.equal(await app.locator('#cliBadge').textContent(), 'agy CLI 就绪')
+  assert.equal(await app.locator('#cliBadge').textContent(), '桌面实时会话就绪')
 
   // 1. Update global settings + custom panel/entry name
   await app.locator('#panelTitle').fill('大力助手 Bot')
@@ -191,11 +198,12 @@ try {
   await app.getByText('白名单 2 人').waitFor()
   assert.equal(await app.locator('#panelHeading').textContent(), '大力助手 Bot')
 
-  // 2. Add a Bot mapping via dialog
+  // 2. Add a Bot mapping bound to a live Desktop conversation via dialog
   await app.locator('#addBotBtn').click()
   await app.locator('#botId').fill('dali4')
   await app.locator('#botName').fill('大力 4 号')
   await app.locator('#botMode').selectOption('home')
+  await app.locator('#botHomeConvSelect').selectOption('9cdbb464-e496-42ff-a99c-e7da4b5fbc37')
   await app.locator('#botPerm').selectOption('auto')
   await app.locator('#botWorkspace').fill('D:\\Works\\Project\\Demo')
   await app.locator('#submitBotBtn').click()
@@ -203,6 +211,7 @@ try {
   const card = app.locator('.bot-card[data-bot-id="dali4"]')
   await card.waitFor()
   assert.match(await card.innerText(), /待配 Token/)
+  assert.match(await card.innerText(), /豆包桌面主工作台/)
 
   // 3. Save psb_... Bot Token -> transitions live to 在线 + @dali4_bot
   await card.locator('input[type="password"]').fill('psb_live_test_token_123')

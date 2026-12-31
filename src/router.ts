@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { botReplyParts, prepareBotOutgoingMessage } from '../vendor/bridge-core/bot-outgoing.ts'
 import type { AgyCliRunner } from './agy-cli.ts'
+import type { DesktopAgentApi } from './desktop-agentapi.ts'
 import {
   prepareQuestion,
   sendReplyImages,
@@ -11,6 +12,7 @@ import {
   type IncomingMessage,
   type PreparedQuestion,
 } from './media.ts'
+import { RepliesTracker } from './replies.ts'
 import type { SecureDataStore } from './secure-store.ts'
 import { BridgeError } from './settings.ts'
 import type { BotMapping, BridgeConfig, JsonValue } from './types.ts'
@@ -34,6 +36,15 @@ const CONTROL_COMMAND_RE = /(?:^|\s)\/(?:home|new|status)(?:\s|$)/i
 const CONTEXT_LIMIT = 30
 const STREAM_THROTTLE_MS = 250
 const SUMMARY_LINE_PREFIX_RE = /^(?:摘要\s*[:：]|\[摘要\s*[:：]|【摘要】\s*[:：]?)/
+
+interface TypingState {
+  count: number
+  timer: ReturnType<typeof setInterval>
+  watching: Set<(working: boolean | null) => void>
+  probe?: AbortController
+  nextProbe?: ReturnType<typeof setTimeout>
+  targetConvId?: string
+}
 
 interface SavedRoute {
   chat: string | null
@@ -80,10 +91,7 @@ function formatStreamingPreview(accumulated: string): string | null {
   if (!trimmedStart) return null
   if (SUMMARY_LINE_PREFIX_RE.test(trimmedStart)) {
     const nl = trimmedStart.indexOf('\n')
-    if (nl < 0) {
-      // Still streaming the first-line summary header; wait until body starts.
-      return null
-    }
+    if (nl < 0) return null
     const body = trimmedStart.slice(nl + 1).replace(/^(?:[ \t]*\r?\n)+/, '')
     return body.trim() ? body.slice(0, 32_000) : null
   }
@@ -106,13 +114,21 @@ export function routeKeyForConversation(serverUrl: string, botId: string, convId
 
 export class BridgeRouter {
   private readonly queues = new Map<string, Promise<unknown>>()
-  private readonly typingTimers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>()
+  private readonly typingTimers = new Map<string, TypingState>()
+  readonly replies: RepliesTracker
 
   constructor(
     private readonly stateStore: SecureDataStore['state'],
     private readonly getCli: () => AgyCliRunner,
     private readonly log: BridgeLogger,
-  ) {}
+    private readonly getDesktopApi?: () => DesktopAgentApi | undefined,
+    private readonly typingTiming: { graceMs?: number; probeMs?: number; maxMs?: number } = {},
+  ) {
+    this.replies = new RepliesTracker({
+      log: (text, isError, botId) => this.log(text, isError, botId),
+      desktopApi: this.getDesktopApi,
+    })
+  }
 
   private serial<T>(key: string, run: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(key)
@@ -132,30 +148,84 @@ export class BridgeRouter {
     })
   }
 
-  private startTyping(conn: ActiveBotConnection, convId: string, key: string): () => void {
-    let entry = this.typingTimers.get(key)
-    if (!entry) {
+  private async probeTyping(state: TypingState, signal: AbortSignal): Promise<void> {
+    let working: boolean | null = null
+    try {
+      const api = this.getDesktopApi?.()
+      if (api && state.targetConvId) {
+        working = await api.isConversationWorking(state.targetConvId, signal)
+      }
+    } catch {
+      working = null
+    }
+    if (signal.aborted) return
+    for (const observe of state.watching) observe(working)
+    if (signal.aborted || !state.watching.size) return
+    state.nextProbe = setTimeout(() => {
+      void this.probeTyping(state, signal)
+    }, this.typingTiming.probeMs ?? 10_000)
+    state.nextProbe.unref?.()
+  }
+
+  private startTyping(
+    conn: ActiveBotConnection,
+    convId: string,
+    key: string,
+    getTargetConvId?: () => string | undefined,
+  ): () => void {
+    let state = this.typingTimers.get(key)
+    if (!state) {
       const renew = () => { void conn.client.sendTyping(convId, true).catch(() => {}) }
       renew()
       const timer = setInterval(renew, 2_500)
       timer.unref?.()
-      entry = { count: 0, timer }
-      this.typingTimers.set(key, entry)
+      state = { count: 0, timer, watching: new Set() }
+      this.typingTimers.set(key, state)
     }
-    entry.count++
+    state.count++
     let stopped = false
+    let idle = 0
+    let failures = 0
+
+    const observe = (working: boolean | null) => {
+      idle = working === false ? idle + 1 : 0
+      if (working === null) failures++
+      if (working) failures = 0
+      if (idle >= 2 || failures >= 2) stop()
+    }
+
     const stop = () => {
       if (stopped) return
       stopped = true
+      clearTimeout(grace)
+      clearTimeout(limit)
       conn.signal.removeEventListener('abort', stop)
       const current = this.typingTimers.get(key)
       if (!current) return
+      if (current.watching.delete(observe) && !current.watching.size) {
+        if (current.nextProbe) clearTimeout(current.nextProbe)
+        current.probe?.abort()
+      }
       if (--current.count <= 0) {
         clearInterval(current.timer)
         this.typingTimers.delete(key)
         void conn.client.sendTyping(convId, false).catch(() => {})
       }
     }
+
+    const grace = setTimeout(() => {
+      if (!state) return
+      state.targetConvId = getTargetConvId?.() || state.targetConvId
+      state.watching.add(observe)
+      if (state.watching.size > 1) return
+      state.probe = new AbortController()
+      void this.probeTyping(state, state.probe.signal)
+    }, this.typingTiming.graceMs ?? 60_000)
+    grace.unref?.()
+
+    const limit = setTimeout(stop, this.typingTiming.maxMs ?? 30 * 60_000)
+    limit.unref?.()
+
     conn.signal.addEventListener('abort', stop, { once: true })
     return stop
   }
@@ -241,42 +311,48 @@ export class BridgeRouter {
         })
 
       if (adminControl === '/home') {
-        await replyText(`已切换至 ${bot.name} 的共享主会话（Home Conversation）`)
+        await replyText(`已绑定 ${bot.name} 的共享桌面主会话（Home Conversation）`)
         this.log('已响应 /home', false, bot.id)
         return
       }
       if (adminControl === '/new') {
-        await replyText('已重置当前聊天会话绑定，下一条消息将创建全新的 Antigravity 会话')
+        await replyText('已清除当前会话绑定，下一条消息将创建新的独立桌面会话')
         this.log('已响应 /new', false, bot.id)
         return
       }
       if (adminControl === '/status') {
         const homeKey = homeKeyForBot(config.serverUrl, bot.id)
-        const homeConv = await this.stateStore.get(homeKey)
+        const savedHome = await this.stateStore.get(homeKey)
+        const effectiveHome = bot.homeConversationId?.trim() || (typeof savedHome === 'string' ? savedHome : '')
+        const desktopApi = !config.agyCli?.trim() ? this.getDesktopApi?.() : undefined
+        const driverLabel = desktopApi?.isAvailable ? 'Antigravity Desktop (agentapi 实时桌面会话)' : 'Antigravity CLI (headless)'
         const bindingLabel =
           route.chat === 'home'
-            ? `共享主会话（${typeof homeConv === 'string' && homeConv ? homeConv : '待首次发消息创建'}）`
+            ? `共享主会话（${effectiveHome || '待首次发消息自动创建'}）`
             : route.chat === 'new' || !route.chat
               ? '独立会话（待下条消息创建）'
               : `独立会话 ID: ${route.chat}`
-        const targetExtra = [
-          bot.agent ? `Agent: ${bot.agent}` : '',
-          bot.model ? `Model: ${bot.model}` : '',
-          bot.workspace ? `工作区: ${bot.workspace}` : '',
-        ].filter(Boolean).join(' · ')
         const contextLine = isGroup ? `\n未读群聊上下文：${unreadContext(route, message).length} 条` : ''
         await replyText(
           `连接状态：${conn.state}\n` +
-          `Bot 映射：${bot.name} (${bot.id})${targetExtra ? `\n运行配置：${targetExtra}` : ''}\n` +
+          `Bot 映射：${bot.name} (${bot.id})\n` +
+          `投递引擎：${driverLabel}\n` +
           `会话路由：${bindingLabel}\n` +
-          `白名单管理员：${allowedUsernames.length} 人${config.allowAllGroupMembers ? '（群成员 @ 问答已开启 · 沙箱模式）' : ''}` +
+          `白名单管理员：${allowedUsernames.map(u => '@' + u).join('、') || '未配置'}${config.allowAllGroupMembers ? '（群成员 @ 问答已开启）' : ''}` +
           contextLine,
         )
         this.log('已响应 /status', false, bot.id)
         return
       }
 
-      await this.forwardToAntigravity(conn, event, config, allowedUsernames, trusted, route, key)
+      // Choose Desktop App `agentapi` (non-blocking live Desktop conversation + `Replies` mailbox, exact parity
+      // with Orca `puresoft-chat-bridge`) whenever available and no custom `agyCli` override was forced.
+      const desktopApi = !config.agyCli?.trim() ? this.getDesktopApi?.() : undefined
+      if (desktopApi?.isAvailable) {
+        await this.forwardToDesktopConversation(desktopApi, conn, event, config, allowedUsernames, trusted, route, key)
+      } else {
+        await this.forwardToHeadlessCli(conn, event, config, allowedUsernames, trusted, route, key)
+      }
     }
 
     return (passive ? execute() : this.serial(key, execute)).catch(error => {
@@ -286,7 +362,8 @@ export class BridgeRouter {
     })
   }
 
-  private async forwardToAntigravity(
+  private async forwardToDesktopConversation(
+    desktopApi: DesktopAgentApi,
     conn: ActiveBotConnection,
     event: IncomingMessage,
     config: BridgeConfig,
@@ -303,13 +380,143 @@ export class BridgeRouter {
 
     let targetConversationId: string | undefined
     if (route.chat === 'home') {
-      const savedHome = await this.stateStore.get(homeKey)
-      if (typeof savedHome === 'string' && savedHome) targetConversationId = savedHome
+      const configuredHome = bot.homeConversationId?.trim()
+      if (configuredHome) {
+        targetConversationId = configuredHome
+      } else {
+        const savedHome = await this.stateStore.get(homeKey)
+        if (typeof savedHome === 'string' && savedHome) {
+          targetConversationId = savedHome
+        }
+      }
     } else if (route.chat && route.chat !== 'new') {
       targetConversationId = route.chat
     }
 
-    this.log(`收到消息，正在转交 Antigravity（${bot.name}）`, false, bot.id)
+    const ticketId = 'tkt_' + randomBytes(8).toString('hex')
+    let resolvedConvId = targetConversationId
+    const stopTyping = this.startTyping(conn, convId, routeKey, () => resolvedConvId)
+    let prepared: PreparedQuestion | undefined
+
+    try {
+      const context = isGroup ? unreadContext(route, message) : []
+      prepared = await prepareQuestion(
+        client,
+        event,
+        signal,
+        {
+          ticketId,
+          isGroup,
+          context,
+          trusted,
+          admins: allowedUsernames,
+          permissionMode: bot.permissionMode ?? 'default',
+          workspace: bot.workspace,
+        },
+        issue => this.log(`群聊上下文图片跳过 (seq #${issue.seq}: ${issue.reason})`, true, bot.id, issue),
+      )
+      signal.throwIfAborted()
+
+      const convTitle = route.chat === 'home'
+        ? `${bot.name} · Puresoft`
+        : prepared.subject
+
+      this.log(
+        `收到消息，正在投递至 Antigravity 桌面会话（${bot.name}${targetConversationId ? ` -> ${targetConversationId.slice(0, 8)}` : ' -> 新建会话'}，回执 ${ticketId}）`,
+        false,
+        bot.id,
+      )
+
+      const dispatched = await desktopApi.dispatchQuestion({
+        bot,
+        targetConversationId,
+        title: convTitle,
+        promptText: prepared.promptText,
+        bodyFile: prepared.bodyFile,
+        signal,
+      })
+      resolvedConvId = dispatched.conversationId
+
+      // Hand ownership of `prepared` temp directory and `stopTyping` over to `RepliesTracker`
+      // so `this.serial(routeKey)` releases immediately (allowing concurrent group mentions!).
+      const ownedRequest = prepared
+      prepared = undefined
+      this.replies.track({
+        ticketId,
+        botId: bot.id,
+        botName: bot.name,
+        client,
+        signal,
+        puresoftConvId: convId,
+        replyToMessageId: message.id,
+        desktopConversationId: dispatched.conversationId,
+        trusted,
+        request: ownedRequest,
+        transcriptBaselineBytes: dispatched.transcriptBaselineBytes,
+        stopTyping,
+        onActivityChange: conn.onActivityChange,
+      })
+
+      if (route.chat === 'home' && !bot.homeConversationId?.trim() && dispatched.conversationId) {
+        await this.stateStore.set(homeKey, dispatched.conversationId).catch(() => {
+          this.log('共享桌面主会话 ID 保存失败', true, bot.id)
+        })
+      }
+      if ((route.chat !== 'home' && (route.chat === 'new' || dispatched.createdNew)) || isGroup) {
+        await this.updateRoute(routeKey, bot, latest => {
+          if (route.chat !== 'home' && dispatched.conversationId) {
+            latest.chat = dispatched.conversationId
+          }
+          if (isGroup) {
+            latest.lastForwardedSeq = Math.max(latest.lastForwardedSeq ?? 0, message.seq)
+          }
+          return true
+        }).catch(() => {
+          this.log('会话路由状态保存失败', true, bot.id)
+        })
+      }
+    } catch (error) {
+      stopTyping()
+      await prepared?.dispose()
+      if (signal.aborted) return
+      const reason = error instanceof BridgeError ? error.message : '投递 Antigravity 桌面会话失败，请检查桌面端状态或会话 ID'
+      this.log(reason, true, bot.id)
+      await client.sendMessage(convId, {
+        ...prepareBotOutgoingMessage(reason),
+        reply_to_id: message.id,
+      }).catch(() => {})
+    }
+  }
+
+  private async forwardToHeadlessCli(
+    conn: ActiveBotConnection,
+    event: IncomingMessage,
+    config: BridgeConfig,
+    allowedUsernames: string[],
+    trusted: boolean,
+    route: SavedRoute,
+    routeKey: string,
+  ): Promise<void> {
+    const { bot, client, signal } = conn
+    const { message } = event
+    const convId = message.conversation_id
+    const isGroup = event.conversation.type === 'group'
+    const homeKey = homeKeyForBot(config.serverUrl, bot.id)
+
+    let targetConversationId: string | undefined
+    if (route.chat === 'home') {
+      const configuredHome = bot.homeConversationId?.trim()
+      if (configuredHome) {
+        targetConversationId = configuredHome
+      } else {
+        const savedHome = await this.stateStore.get(homeKey)
+        if (typeof savedHome === 'string' && savedHome) targetConversationId = savedHome
+      }
+    } else if (route.chat && route.chat !== 'new') {
+      targetConversationId = route.chat
+    }
+
+    this.log(`收到消息，正在转交 Antigravity CLI（${bot.name}）`, false, bot.id)
     const stopTyping = this.startTyping(conn, convId, routeKey)
     conn.activeTurns++
     conn.onActivityChange?.()
@@ -347,27 +554,23 @@ export class BridgeRouter {
             status: 'streaming',
           })
         }
-      }).catch(() => {
-        // Streaming edit errors are non-fatal; final delivery will reconcile.
-      })
+      }).catch(() => {})
     }
 
     try {
       const context = isGroup ? unreadContext(route, message) : []
-      const authContext = {
-        isGroup,
-        context,
-        trusted,
-        admins: allowedUsernames,
-        permissionMode: bot.permissionMode ?? 'default',
-        workspace: bot.workspace,
-      }
-
       prepared = await prepareQuestion(
         client,
         event,
         signal,
-        authContext,
+        {
+          isGroup,
+          context,
+          trusted,
+          admins: allowedUsernames,
+          permissionMode: bot.permissionMode ?? 'default',
+          workspace: bot.workspace,
+        },
         issue => this.log(`群聊上下文图片跳过 (seq #${issue.seq}: ${issue.reason})`, true, bot.id, issue),
       )
       signal.throwIfAborted()
@@ -390,7 +593,6 @@ export class BridgeRouter {
       await streamChain
       signal.throwIfAborted()
 
-      // Persist updated conversation binding & group watermark before/alongside reply delivery.
       if (route.chat === 'home' && result.conversationId) {
         await this.stateStore.set(homeKey, result.conversationId).catch(() => {
           this.log('共享主会话 ID 保存失败', true, bot.id)
@@ -479,7 +681,7 @@ export class BridgeRouter {
       stopTyping()
       conn.activeTurns = Math.max(0, conn.activeTurns - 1)
       conn.onActivityChange?.()
-      await prepared?.dispose().catch(() => {})
+      await prepared?.dispose()
     }
   }
 }

@@ -8,6 +8,7 @@ export const SERVER_NAME = 'bridge'
 export const SIDECAR_NAME = 'bot-bridge'
 export const OPEN_BRIDGE_TOOL = 'open_bridge'
 export const BRIDGE_STATUS_TOOL = 'bridge_status'
+export const BRIDGE_REPLY_TOOL = 'bridge_reply'
 export const PANEL_TITLE = 'Puresoft Bot'
 export const UI_RESOURCE_URI = 'ui://puresoft-chat-bridge/main.html'
 export const EVENTS_RESOURCE_URI = 'puresoft-bridge://events'
@@ -43,6 +44,7 @@ export interface BotMapping {
   id: string
   name: string
   defaultMode: BotRoutingMode
+  homeConversationId?: string
   workspace?: string
   agent?: string
   model?: string
@@ -68,6 +70,26 @@ export type BotConnectionState =
   | 'unconfigured'
   | 'error'
 
+export interface DesktopConversationSummary {
+  id: string
+  title: string
+  runState?: string
+  updatedAt?: string
+}
+
+export interface BridgeReplyInput {
+  ticketId: string
+  body: string
+  summary?: string
+  files?: string[]
+}
+
+export interface BridgeReplyResult {
+  deliveredParts: number
+  uploadedImages: number
+  conversationId: string
+}
+
 export interface BotRuntimeStatus extends BotMapping {
   tokenSet: boolean
   state: BotConnectionState
@@ -76,7 +98,8 @@ export interface BotRuntimeStatus extends BotMapping {
   botUserId?: string
   activeTurns: number
   boundRouteCount: number
-  homeConversationId?: string | null
+  homeConversationId?: string
+  homeConversationTitle?: string
   lastError?: string
 }
 
@@ -96,6 +119,8 @@ export interface BuildIdentity {
 
 export interface BridgeSnapshot extends BuildIdentity {
   mode: 'daemon' | 'direct'
+  isSidecar?: boolean
+  driver?: 'desktop-agentapi' | 'agy-cli'
   daemonPid: number
   startedAt: string
   dataDir: string
@@ -104,6 +129,7 @@ export interface BridgeSnapshot extends BuildIdentity {
   agyCliDetail: string
   config: BridgeConfig
   allowedList: string[]
+  desktopConversations: DesktopConversationSummary[]
   bots: BotRuntimeStatus[]
   logs: BridgeLogEntry[]
   eventCursor: number

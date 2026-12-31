@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { PuresoftBotClient, type BotClientOptions } from '../vendor/bridge-core/sdk/client.ts'
 import { LocalAgyCli, type AgyCliRunner } from './agy-cli.ts'
+import { DesktopAgentApi, type HostLsCredentials } from './desktop-agentapi.ts'
 import { BridgeRouter, homeKeyForBot, routeKeyPrefix, type ActiveBotConnection } from './router.ts'
 import { atomicWriteJson, hardenPathPermissions, type AclHardener, type SecureDataStore } from './secure-store.ts'
 import { BridgeError, isValidBotToken, parseBridgeConfig } from './settings.ts'
@@ -19,8 +20,11 @@ import {
   type BridgeConfig,
   type BridgeLogEntry,
   type BridgePollResult,
+  type BridgeReplyInput,
+  type BridgeReplyResult,
   type BridgeSnapshot,
   type BuildIdentity,
+  type DesktopConversationSummary,
 } from './types.ts'
 
 export interface BridgeBackend {
@@ -28,6 +32,8 @@ export interface BridgeBackend {
   saveConfig(input: Partial<BridgeConfig>): Promise<BridgeSnapshot>
   saveToken(botId: string, token: string): Promise<BridgeSnapshot>
   deleteToken(botId: string): Promise<BridgeSnapshot>
+  deliverReply(input: BridgeReplyInput): Promise<BridgeReplyResult>
+  syncHostEnv?(creds: HostLsCredentials): Promise<void>
   reload(): Promise<BridgeSnapshot>
   resetRoutes(botId?: string): Promise<BridgeSnapshot>
   pollEvents(afterSeq: number, expectedEpoch?: string): Promise<BridgePollResult>
@@ -151,6 +157,8 @@ export interface DirectBridgeBackendOptions {
   store: SecureDataStore
   buildIdentity?: BuildIdentity
   mode?: 'daemon' | 'direct'
+  isSidecar?: boolean
+  desktopApi?: DesktopAgentApi | false
   createBotClient?: (options: BotClientOptions) => PuresoftBotClient
   createCliRunner?: (configuredPath?: string) => AgyCliRunner
   onStderrLog?: (line: string) => void
@@ -160,6 +168,8 @@ export class DirectBridgeBackend implements BridgeBackend {
   private readonly store: SecureDataStore
   private readonly buildIdentity: BuildIdentity
   private readonly mode: 'daemon' | 'direct'
+  private readonly isSidecar: boolean
+  private readonly desktopApi?: DesktopAgentApi
   private readonly createBotClient: (options: BotClientOptions) => PuresoftBotClient
   private readonly createCliRunner: (configuredPath?: string) => AgyCliRunner
   private readonly onStderrLog?: (line: string) => void
@@ -172,6 +182,7 @@ export class DirectBridgeBackend implements BridgeBackend {
 
   private cliRunner: AgyCliRunner
   private cliProbeCache?: { path: string; checkedAt: number; available: boolean; detail: string }
+  private desktopConvsCache?: { checkedAt: number; items: DesktopConversationSummary[] }
   private currentConfig: BridgeConfig = {
     serverUrl: 'https://kr.puresoft.dpdns.org/chat',
     allowedUsernames: '',
@@ -190,6 +201,7 @@ export class DirectBridgeBackend implements BridgeBackend {
   constructor(options: DirectBridgeBackendOptions) {
     this.store = options.store
     this.mode = options.mode ?? 'direct'
+    this.isSidecar = options.isSidecar ?? (process.env.PURESOFT_IS_SIDECAR === '1' || Boolean(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR))
     this.buildIdentity = options.buildIdentity ?? {
       buildVersion: PLUGIN_VERSION,
       buildHash: 'dev',
@@ -199,11 +211,19 @@ export class DirectBridgeBackend implements BridgeBackend {
     this.createCliRunner = options.createCliRunner ?? (configured => new LocalAgyCli(configured))
     this.onStderrLog = options.onStderrLog
     this.cliRunner = this.createCliRunner()
+    if (options.desktopApi === false) {
+      this.desktopApi = undefined
+    } else if (options.desktopApi) {
+      this.desktopApi = options.desktopApi
+    } else if (!options.createCliRunner) {
+      this.desktopApi = new DesktopAgentApi()
+    }
 
     this.router = new BridgeRouter(
       this.store.state,
       () => this.cliRunner,
       (text, isError = false, botId) => this.recordLog(text, isError, botId),
+      () => this.desktopApi,
     )
   }
 
@@ -256,7 +276,16 @@ export class DirectBridgeBackend implements BridgeBackend {
     await this.reload()
   }
 
-  private async probeCliStatus(): Promise<{ path: string; available: boolean; detail: string }> {
+  private async probeCliStatus(): Promise<{ path: string; available: boolean; detail: string; driver: 'desktop-agentapi' | 'agy-cli' }> {
+    if (!this.currentConfig.agyCli?.trim() && this.desktopApi?.isAvailable) {
+      const displayPath = this.desktopApi.spec?.displayPath ?? 'agentapi'
+      return {
+        path: displayPath,
+        available: true,
+        detail: `Antigravity Desktop 实时会话 (${displayPath})`,
+        driver: 'desktop-agentapi',
+      }
+    }
     const execPath = this.cliRunner.executable
     const now = Date.now()
     if (this.cliProbeCache && this.cliProbeCache.path === execPath && now - this.cliProbeCache.checkedAt < 15_000) {
@@ -264,6 +293,7 @@ export class DirectBridgeBackend implements BridgeBackend {
         path: execPath,
         available: this.cliProbeCache.available,
         detail: this.cliProbeCache.detail,
+        driver: 'agy-cli',
       }
     }
     const res = await this.cliRunner.probe()
@@ -273,7 +303,31 @@ export class DirectBridgeBackend implements BridgeBackend {
       available: res.available,
       detail: res.detail,
     }
-    return { path: execPath, ...res }
+    return { path: execPath, ...res, driver: 'agy-cli' }
+  }
+
+  private async listDesktopConvsCached(): Promise<DesktopConversationSummary[]> {
+    if (!this.desktopApi) return []
+    const now = Date.now()
+    if (this.desktopConvsCache && now - this.desktopConvsCache.checkedAt < 4_000) {
+      return this.desktopConvsCache.items
+    }
+    const items = await this.desktopApi.listDesktopConversations()
+    if (items.length > 0 || !this.desktopConvsCache) {
+      this.desktopConvsCache = { checkedAt: now, items }
+    }
+    return this.desktopConvsCache?.items ?? []
+  }
+
+  async syncHostEnv(creds: HostLsCredentials): Promise<void> {
+    if (!this.desktopApi) return
+    this.desktopApi.updateCredentials(creds)
+    this.desktopConvsCache = undefined
+  }
+
+  async deliverReply(input: BridgeReplyInput): Promise<BridgeReplyResult> {
+    await this.ensureStarted()
+    return this.router.replies.deliverReply(input)
   }
 
   private createManagedConnection(
@@ -353,6 +407,9 @@ export class DirectBridgeBackend implements BridgeBackend {
     }
     if (pending.length) {
       await Promise.allSettled(pending)
+    }
+    if (!keep) {
+      await this.router.replies.drain()
     }
     await this.store.state.flush()
   }
@@ -489,11 +546,13 @@ export class DirectBridgeBackend implements BridgeBackend {
 
   async getSnapshot(): Promise<BridgeSnapshot> {
     await this.ensureStarted()
-    const [allState, cliStatus] = await Promise.all([
+    const [allState, cliStatus, desktopConversations] = await Promise.all([
       this.store.state.getAll(),
       this.probeCliStatus(),
+      this.listDesktopConvsCached(),
     ])
     const stateKeys = Object.keys(allState)
+    const convTitleMap = new Map(desktopConversations.map(c => [c.id, c.title]))
 
     const bots: BotRuntimeStatus[] = this.currentConfig.botMappings.map(mapping => {
       const tokenSet = this.currentTokens.has(mapping.id)
@@ -502,7 +561,8 @@ export class DirectBridgeBackend implements BridgeBackend {
       const boundRouteCount = stateKeys.filter(k => k.startsWith(prefix)).length
       const homeKey = homeKeyForBot(this.currentConfig.serverUrl, mapping.id)
       const homeVal = allState[homeKey]
-      const homeConversationId = typeof homeVal === 'string' && homeVal ? homeVal : null
+      const effectiveHomeId = mapping.homeConversationId?.trim() || (typeof homeVal === 'string' && homeVal ? homeVal : undefined)
+      const homeConversationTitle = effectiveHomeId ? convTitleMap.get(effectiveHomeId) : undefined
 
       let state: BotConnectionState = 'unconfigured'
       if (tokenSet) {
@@ -515,6 +575,8 @@ export class DirectBridgeBackend implements BridgeBackend {
         }
       }
 
+      const activeTurns = (conn?.activeTurns ?? 0) + this.router.replies.activeCountForBot(mapping.id)
+
       return {
         ...mapping,
         tokenSet,
@@ -522,9 +584,10 @@ export class DirectBridgeBackend implements BridgeBackend {
         ...(conn?.selfUsername ? { botUsername: conn.selfUsername } : {}),
         ...(conn?.selfDisplayName ? { botDisplayName: conn.selfDisplayName } : {}),
         ...(conn?.selfUserId ? { botUserId: conn.selfUserId } : {}),
-        activeTurns: conn?.activeTurns ?? 0,
+        activeTurns,
         boundRouteCount,
-        homeConversationId,
+        ...(effectiveHomeId ? { homeConversationId: effectiveHomeId } : {}),
+        ...(homeConversationTitle ? { homeConversationTitle } : {}),
         ...(!this.currentAllowed.length && tokenSet
           ? { lastError: '请先配置至少一名白名单管理员用户名' }
           : conn?.lastError
@@ -535,6 +598,8 @@ export class DirectBridgeBackend implements BridgeBackend {
 
     return {
       mode: this.mode,
+      isSidecar: this.isSidecar,
+      driver: cliStatus.driver,
       daemonPid: process.pid,
       startedAt: this.startedAt,
       ...this.buildIdentity,
@@ -544,6 +609,7 @@ export class DirectBridgeBackend implements BridgeBackend {
       agyCliDetail: cliStatus.detail,
       config: structuredClone(this.currentConfig),
       allowedList: [...this.currentAllowed],
+      desktopConversations,
       bots,
       logs: [...this.logs],
       eventCursor: this.eventSeq,
@@ -868,6 +934,20 @@ export class LocalBridgeDaemon {
         return this.backend.saveToken(String(params.botId ?? ''), String(params.token ?? ''))
       case 'daemon.deleteToken':
         return this.backend.deleteToken(String(params.botId ?? ''))
+      case 'daemon.reply':
+        return this.backend.deliverReply({
+          ticketId: String(params.ticketId ?? ''),
+          body: String(params.body ?? ''),
+          ...(typeof params.summary === 'string' ? { summary: params.summary } : {}),
+          ...(Array.isArray(params.files) ? { files: params.files.map(String) } : {}),
+        })
+      case 'daemon.syncHostEnv':
+        await this.backend.syncHostEnv({
+          ...(typeof params.lsAddress === 'string' ? { lsAddress: params.lsAddress } : {}),
+          ...(typeof params.csrfToken === 'string' ? { csrfToken: params.csrfToken } : {}),
+          ...(typeof params.appDataDir === 'string' ? { appDataDir: params.appDataDir } : {}),
+        })
+        return { ok: true }
       case 'daemon.reload':
         return this.backend.reload()
       case 'daemon.resetRoutes':
@@ -1073,11 +1153,31 @@ export class BridgeIpcClient implements BridgeBackend {
     try {
       const snap = await this.sendRaw<BridgeSnapshot>(socket, 'daemon.auth', { token: meta.token }, this.connectTimeoutMs)
       if (shouldReplaceDaemon(snap, this.buildIdentity)) {
+        const wasSidecar = snap.isSidecar === true
         await this.sendRaw(socket, 'daemon.shutdown', { reason: 'upgrade' }, 2_000).catch(() => {})
         this.detachSocket(false)
         const deadline = Date.now() + 3_500
         while (Date.now() < deadline && isProcessAlive(snap.daemonPid)) await delay(60)
+        if (wasSidecar) {
+          // Give Antigravity App's Sidecar supervisor (`restart_policy: "always"`) priority to respawn
+          // the Sidecar with full `agentapi --as-user` privileges before falling back to local spawn.
+          const sidecarDeadline = Date.now() + 5_500
+          while (Date.now() < sidecarDeadline) {
+            await delay(150)
+            const freshMeta = await readDaemonMetadata(this.dataDir)
+            if (freshMeta && freshMeta.pid !== snap.daemonPid && isProcessAlive(freshMeta.pid)) {
+              break
+            }
+          }
+        }
         return 'outdated'
+      }
+      if (process.env.ANTIGRAVITY_LS_ADDRESS || process.env.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_APP_DATA_DIR) {
+        void this.sendRaw(socket, 'daemon.syncHostEnv', {
+          lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
+          csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
+          appDataDir: process.env.ANTIGRAVITY_APP_DATA_DIR,
+        }, 2_000).catch(() => {})
       }
       this.reconnectAttempts = 0
       return 'connected'
@@ -1191,6 +1291,15 @@ export class BridgeIpcClient implements BridgeBackend {
 
   deleteToken(botId: string): Promise<BridgeSnapshot> {
     return this.request<BridgeSnapshot>('daemon.deleteToken', { botId })
+  }
+
+  deliverReply(input: BridgeReplyInput): Promise<BridgeReplyResult> {
+    return this.request<BridgeReplyResult>('daemon.reply', {
+      ticketId: input.ticketId,
+      body: input.body,
+      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.files !== undefined ? { files: input.files } : {}),
+    }, 60_000)
   }
 
   reload(): Promise<BridgeSnapshot> {

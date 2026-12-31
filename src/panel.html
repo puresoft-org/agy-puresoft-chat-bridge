@@ -104,20 +104,30 @@
         <label class="field">
           <span>默认会话路由</span>
           <select id="botMode">
-            <option value="dedicated">独立会话（每个群/单聊各自绑定）</option>
-            <option value="home">共享主会话（所有会话共用记忆）</option>
+            <option value="home">共享桌面主会话（推荐，与桌面会话实时互通）</option>
+            <option value="dedicated">独立会话（每个群/单聊各自绑定会话）</option>
           </select>
         </label>
         <label class="field">
           <span>管理员执行权限</span>
           <select id="botPerm">
-            <option value="default">默认（只读/受控）</option>
+            <option value="default">默认（遵循桌面会话设置）</option>
             <option value="accept-edits">自动接受文件编辑 (accept-edits)</option>
             <option value="auto">智能自动执行 (auto)</option>
             <option value="skip-permissions">完全免确认 (skip-permissions)</option>
           </select>
         </label>
       </div>
+      <label class="field">
+        <span>绑定 Antigravity 桌面主会话（可选，对应共享主会话模式）</span>
+        <select id="botHomeConvSelect">
+          <option value="">自动新建专属桌面会话（首次收到消息时自动创建）</option>
+        </select>
+      </label>
+      <label class="field" id="botHomeConvCustomWrap" hidden>
+        <span>自定义桌面主会话 ID（UUID）</span>
+        <input id="botHomeConvCustom" type="text" placeholder="粘贴 Antigravity 会话 ID" autocomplete="off" spellcheck="false">
+      </label>
       <label class="field">
         <span>绑定工作区目录（可选，Bot 将在此目录执行任务）</span>
         <input id="botWorkspace" type="text" placeholder="例如：D:\Works\Project\MyRepo" autocomplete="off" spellcheck="false">

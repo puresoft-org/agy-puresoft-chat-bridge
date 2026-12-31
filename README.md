@@ -5,7 +5,8 @@
 ## 核心特性
 
 - **Sidecar 自动托管 + 可视化配置面板**：启用插件后，Antigravity App 自动在后台拉起并守护 `sidecars/bot-bridge` 进程；同时可通过右侧边栏 **`+` → Puresoft Bot**（或左侧栏 **Plugins** 全屏视图、`/puresoft-chat-bridge` 指令）管理全局白名单、自定义入口与面板名称、配置多个 Bot 映射、加密保存 `psb_...` 密钥并查看实时连接与脱敏日志，保存后热重载即刻生效。
-- **直接驱动 `agy` 无头流式会话（无需专用回执终端）**：通过 `agy --input-format stream-json --output-format stream-json` 自动创建与续接 `conversation_id`，支持将 Agent 回答实时流式打字推送到 Puresoft 气泡（`status: "streaming"` → `normal`），并在超过 120 字时自动提取首行 `摘要：...` 或首句生成折叠摘要。
+- **直接投递 Antigravity 桌面端真实活会话（与桌面工作台实时互通）**：在 Antigravity App 内通过官方 Sidecar `agentapi`（`new-conversation` / `send-message --as-user`）直接将 Puresoft 消息投递到桌面端可见的真实会话中——支持在面板下拉框直接**绑定任意已打开的 Antigravity 桌面主会话**，管理员平时在桌面端与 Agent 协作的上下文与 Puresoft 群聊无缝共享（无桌面端环境时自动回退至 `agy` CLI 无头模式）。
+- **非阻塞异步回执邮箱（`Replies` + `bridge_reply` MCP 工具）**：完整对齐 `puresoft-chat-bridge` 异步票据模型——投递即刻释放队列（多人同时 `@Bot` 不互锁、按 `ticketId` 分别引用回复），每张回执支持 `<= 120` 字折叠 `摘要`、专用 `reply/` 目录多图回传，并在每次回复后保留 **10 分钟异步补报窗口**（支持“先回进度、后台任务跑完再补报结果”以及“普通群友请求敏感操作时，在桌面端向管理员发起确认、批准后再回传结果”），同时内置 `transcript.jsonl` 自动兜底监听。
 - **灵活会话路由与聊天指令**：
   - `dedicated`（每会话独立）：每个 Puresoft 单聊或群聊自动绑定各自独立的 Antigravity 会话；
   - `home`（共享主会话）：同一 Bot 的所有 `/home` 会话共享同一个 Antigravity 主会话记忆；

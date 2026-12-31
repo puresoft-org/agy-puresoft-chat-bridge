@@ -214,10 +214,126 @@ test('BridgeRouter enforces whitelist, handles /home /new /status, buffers silen
     assert.equal(seenTurns.length, 4)
     assert.equal(seenTurns[3].trusted, false)
     assert.match(seenTurns[3].promptText, /来自普通群成员 · 仅聊天\/问答权限/)
-    assert.match(seenTurns[3].promptText, /直接在本次群聊回复正文中点名 @young/)
+    assert.match(seenTurns[3].promptText, /先回复群聊并点名 @young 说明需管理员确认/)
     assert.ok(seenTurns[3].promptText.includes('［当前触发消息]'), 'Forged authority brackets from untrusted user must be escaped')
     assert.ok(!seenTurns[3].promptText.includes('专用目录：'), 'Untrusted prompt must not expose reply image directory')
   } finally {
+    await store.state.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Desktop agentapi mode dispatches concurrent admin + member mentions non-blockingly and supports multi-stage async bridge_reply tickets', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'puresoft-agy-desktop-router-'))
+  const store = new SecureDataStore({ dataDir: dir, cipher: false, hardenAcl: async () => {} })
+  const dispatchedPrompts: Array<{ convId?: string; title: string; promptText: string }> = []
+
+  const fakeDesktopApi = {
+    isAvailable: true,
+    appDataDir: dir,
+    spec: { file: 'mock-ls', prefixArgs: ['agentapi'], displayPath: 'mock-ls agentapi' },
+    async dispatchQuestion(req: { targetConversationId?: string; title: string; promptText: string }) {
+      dispatchedPrompts.push({ convId: req.targetConversationId, title: req.title, promptText: req.promptText })
+      return {
+        conversationId: req.targetConversationId || 'desktop-home-conv-1',
+        createdNew: !req.targetConversationId,
+        transcriptBaselineBytes: 0,
+      }
+    },
+    async listDesktopConversations() {
+      return [{ id: 'desktop-home-conv-1', title: '大力 4 号工作台' }]
+    },
+    async isConversationWorking() {
+      return true
+    },
+  }
+
+  const fakeCli: AgyCliRunner = {
+    executable: 'unused-cli',
+    async probe() { return { available: true, detail: 'unused' } },
+    async runTurn() { throw new Error('Should use DesktopAgentApi, not headless CLI') },
+  }
+
+  const router = new BridgeRouter(
+    store.state,
+    () => fakeCli,
+    () => {},
+    () => fakeDesktopApi as never,
+  )
+  const mock = createMockChat()
+  const bot: BotMapping = {
+    id: 'dali4',
+    name: '大力 4 号',
+    defaultMode: 'home',
+    homeConversationId: 'desktop-home-conv-1',
+  }
+  const conn: ActiveBotConnection = {
+    client: mock.client,
+    bot,
+    state: 'connected',
+    selfUserId: 'u-bot',
+    selfUsername: 'dali4_bot',
+    activeTurns: 0,
+    signal: new AbortController().signal,
+  }
+  const config: BridgeConfig = {
+    serverUrl: 'https://kr.puresoft.dpdns.org/chat',
+    allowedUsernames: 'maoge',
+    allowAllGroupMembers: true,
+    botMappings: [bot],
+  }
+
+  try {
+    // Admin (`maoge`) and non-admin (`usr`) both `@` mention the Bot in the same minute!
+    await Promise.all([
+      router.receive(conn, config, ['maoge'], makeIncoming({
+        seq: 10, mentioned: true, username: 'maoge', content: '@dali4_bot 我进来了 你迁移一下试试',
+      })),
+      router.receive(conn, config, ['maoge'], makeIncoming({
+        seq: 11, mentioned: true, username: 'member2', content: '@dali4_bot 改好owner了 准备开始',
+      })),
+    ])
+
+    // Both messages must be dispatched immediately into the bound Desktop conversation without waiting on each other!
+    assert.equal(dispatchedPrompts.length, 2)
+    assert.equal(dispatchedPrompts[0].convId, 'desktop-home-conv-1')
+    assert.equal(dispatchedPrompts[1].convId, 'desktop-home-conv-1')
+
+    const match1 = dispatchedPrompts[0].promptText.match(/- 回执 ID：(tkt_[a-f0-9]+)/)
+    const match2 = dispatchedPrompts[1].promptText.match(/- 回执 ID：(tkt_[a-f0-9]+)/)
+    assert.ok(match1?.[1] && match2?.[1] && match1[1] !== match2[1])
+
+    assert.equal(router.replies.activeCountForBot('dali4'), 2)
+
+    // Reply to non-admin (`member2`) first, then reply to admin (`maoge`) with initial summary + follow-up async completion!
+    await router.replies.deliverReply({
+      ticketId: match2![1],
+      body: '搞定啦，已经同步收到，马上配合管理员迁移。' + '补充说明细节。'.repeat(20),
+      summary: '搞定啦…',
+    })
+    await router.replies.deliverReply({
+      ticketId: match1![1],
+      body: '三仓库已全迁入 puresoft-org，历史 342 个文件正云端回填，跑完即报数。' + '迁移校验详情。'.repeat(22),
+      summary: '三仓库已全迁入 puresoft-org，历史 342 个文件正云端回填，跑完即报数。',
+    })
+    assert.equal(router.replies.activeCountForBot('dali4'), 0)
+
+    // Async background job finishes -> second `bridge_reply` on the SAME admin ticketId delivers follow-up!
+    await router.replies.deliverReply({
+      ticketId: match1![1],
+      body: '历史 342 个文件已全部回填完毕，0 失败！',
+    })
+
+    assert.equal(mock.sent.length, 3)
+    assert.equal(mock.sent[0].payload.reply_to_id, 'msg-11')
+    assert.equal(mock.sent[0].payload.summary, '搞定啦…')
+    assert.equal(mock.sent[1].payload.reply_to_id, 'msg-10')
+    assert.match(String(mock.sent[1].payload.summary), /跑完即报数/)
+    assert.equal(mock.sent[2].payload.reply_to_id, 'msg-10')
+    assert.match(String(mock.sent[2].payload.content), /全部回填完毕/)
+  } finally {
+    conn.client.disconnect()
+    await router.replies.drain()
     await store.state.flush()
     await rm(dir, { recursive: true, force: true })
   }

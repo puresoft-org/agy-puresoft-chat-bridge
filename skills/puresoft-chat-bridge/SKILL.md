@@ -29,10 +29,8 @@ This plugin bridges Puresoft Chat Bots (`/bot/ws`) to Google Antigravity convers
 - Guide the user to create a WebSocket-mode Bot in Puresoft Chat (set `group_policy=all` if silent group context buffering is desired), copy its `psb_...` token, and paste it directly into the password box on that Bot's card inside the **Puresoft Bot** panel.
 - Tokens are encrypted on Windows with current-user DPAPI (`dpapi-v1`) and NTFS user-only ACLs (`0600` on macOS/Linux) inside `~/.gemini/antigravity/plugin-data/puresoft-chat-bridge/secrets.json`.
 
-## Routing & Chat Commands
+## Routing, Live Desktop Conversations & `bridge_reply`
 
-- **Admin whitelist (`allowedUsernames`)**: Required before any Bot connection activates. Only whitelisted usernames can trigger DMs or run `/home`, `/new`, and `/status` (including `@bot /new`).
-- **Group member Q&A (`allowAllGroupMembers`)**: Optional. When enabled, non-Bot human group members who explicitly `@` mention the Bot can ask questions; their runs are automatically forced into `--sandbox` with default read-only permissions and an injected non-admin authority boundary.
-- **Routing modes**:
-  - `dedicated`: Each Puresoft DM or group binds its own persistent Antigravity `conversation_id` (`/new` resets the binding for the next message).
-  - `home`: All rooms in `/home` mode for that Bot share one persistent Antigravity Home conversation.
+- **Live Desktop Conversation Binding (`home` mode, default)**: Inside Antigravity App, the Sidecar uses `agentapi` (`new-conversation` / `send-message --as-user`) + `ConversationService` to deliver Puresoft messages **directly into a real visible Antigravity Desktop conversation** (users can pick any existing open Desktop conversation from the **绑定 Antigravity 桌面主会话** dropdown in the Bot dialog, or let the bridge auto-create one on the first message).
+- **Asynchronous Non-Blocking Ticket Mailbox (`bridge_reply`)**: Each incoming Puresoft trigger receives a unique `ticketId` (`tkt_...`, valid for 2 hours initially plus 10 minutes after each reply for multi-stage async follow-ups). The Desktop conversation sends its Puresoft reply via `bridge_reply` (`{ ticketId, body, summary?, files? }`), supporting collapsible `<= 120`-char summaries and `reply/` image uploads (with an automatic `transcript.jsonl` fallback if a turn finishes without calling `bridge_reply`).
+- **Admin whitelist (`allowedUsernames`) & confirmation loop**: Required before any Bot connection activates. Only whitelisted usernames can trigger DMs or run `/home`, `/new`, and `/status`. When `allowAllGroupMembers` is enabled, non-admin group members who `@` mention the Bot can ask questions; if they request host writes or sensitive operations, the live Desktop conversation notifies them in group chat (`@admin`) and asks the human administrator directly in the Antigravity Desktop conversation for approval before executing.

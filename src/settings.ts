@@ -50,9 +50,16 @@ export function normalizeBotMapping(raw: unknown): BotMapping {
     throw new BridgeError(`Bot「${id}」显示名称无效`)
   }
 
-  const defaultMode = (typeof r.defaultMode === 'string' ? r.defaultMode.trim() : 'dedicated') as BotRoutingMode
+  const defaultMode = (typeof r.defaultMode === 'string' && r.defaultMode.trim() ? r.defaultMode.trim() : 'home') as BotRoutingMode
   if (!VALID_MODES.has(defaultMode)) {
     throw new BridgeError(`Bot「${id}」defaultMode 必须是 dedicated 或 home`)
+  }
+
+  const homeConversationId = typeof r.homeConversationId === 'string' && r.homeConversationId.trim()
+    ? r.homeConversationId.trim()
+    : undefined
+  if (homeConversationId && !/^[A-Za-z0-9_/-]{1,128}$/.test(homeConversationId)) {
+    throw new BridgeError(`Bot「${id}」绑定的桌面主会话 ID 格式无效`)
   }
 
   const workspace = typeof r.workspace === 'string' && r.workspace.trim() ? r.workspace.trim() : undefined
@@ -88,6 +95,7 @@ export function normalizeBotMapping(raw: unknown): BotMapping {
     id,
     name,
     defaultMode,
+    ...(homeConversationId ? { homeConversationId } : {}),
     ...(workspace ? { workspace } : {}),
     ...(agent ? { agent } : {}),
     ...(model ? { model } : {}),

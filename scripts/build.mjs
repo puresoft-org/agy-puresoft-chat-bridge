@@ -67,7 +67,7 @@ async function buildBridgePlugin() {
     writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
     writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8'),
     writeFile(sidecarJsonPath, JSON.stringify(sidecarManifest, null, 2) + '\n', 'utf8'),
-    writeFile(sidecarEntryPath, "import '../../bundle/bridge.js'\n", 'utf8'),
+    writeFile(sidecarEntryPath, "process.env.PURESOFT_IS_SIDECAR = '1'\nawait import('../../bundle/bridge.js')\n", 'utf8'),
   ])
 
   const tsconfigPath = join(rootDir, 'tsconfig.json')
