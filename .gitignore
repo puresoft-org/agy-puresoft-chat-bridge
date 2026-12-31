@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+*.tmp
+*.tsbuildinfo
+.env
+.env.*
+/bundle/*
+!/bundle/bridge.js
+!/bundle/server.js
+!/bundle/app.html
+!/plugin.json
+!/mcp_config.json
+!/sidecars/bot-bridge/sidecar.json
+!/sidecars/bot-bridge/main.mjs

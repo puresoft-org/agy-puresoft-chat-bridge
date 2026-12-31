@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bundle/server.js"
+      ]
+    }
+  }
+}

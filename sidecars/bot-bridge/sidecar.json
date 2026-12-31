@@ -1,0 +1,9 @@
+{
+  "display_name": "Puresoft Bot",
+  "description": "Maintains Puresoft Chat Bot WebSocket connections (/bot/ws) and forwards authorized mentions and DMs to Google Antigravity conversations.",
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "restart_policy": "always"
+}

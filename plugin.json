@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "puresoft-chat-bridge",
+  "displayName": "Puresoft Bot",
+  "version": "1.0.0",
+  "description": "通过后台 Sidecar 将 Puresoft Chat Bot（/bot/ws）桥接至 Google Antigravity 会话，支持白名单鉴权、群上下文缓冲、多模态收发图与侧边栏可视化配置。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Puresoft Bot 配置与状态面板",
+    "查看 Puresoft Bot 当前连接状态与最近日志",
+    "介绍如何配置 Puresoft Bot Token、白名单与自定义名称"
+  ],
+  "author": {
+    "name": "puresoft-org",
+    "url": "https://github.com/puresoft-org"
+  },
+  "homepage": "https://github.com/puresoft-org/agy-puresoft-chat-bridge",
+  "repository": "https://github.com/puresoft-org/agy-puresoft-chat-bridge",
+  "license": "MIT",
+  "keywords": [
+    "puresoft",
+    "chat",
+    "bot",
+    "bridge",
+    "sidecar",
+    "mcp-app"
+  ]
+}
