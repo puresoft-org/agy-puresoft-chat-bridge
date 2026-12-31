@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -80,7 +80,7 @@ export function buildAgyCliArgs(request: Pick<AgyTurnRequest, 'bot' | 'conversat
     if (perm === 'accept-edits') {
       args.push('--mode', 'accept-edits')
     } else if (perm === 'auto') {
-      args.push('--mode', 'auto', '--sandbox')
+      args.push('--mode', 'auto')
     } else if (perm === 'skip-permissions') {
       args.push('--dangerously-skip-permissions')
     }
@@ -89,9 +89,21 @@ export function buildAgyCliArgs(request: Pick<AgyTurnRequest, 'bot' | 'conversat
   args.push('--add-dir', request.questionDir)
   if (request.bot.workspace?.trim()) {
     args.push('--add-dir', request.bot.workspace.trim())
+  } else if (request.trusted) {
+    args.push('--add-dir', resolveDefaultBotWorkspace())
   }
 
   return args
+}
+
+export function resolveDefaultBotWorkspace(): string {
+  const scratch = join(homedir(), '.gemini', 'antigravity', 'scratch')
+  try {
+    mkdirSync(scratch, { recursive: true })
+    return scratch
+  } catch {
+    return homedir()
+  }
 }
 
 function classifyCliFailure(rawError: string, stderr: string): { message: string; missingConversation: boolean } {
@@ -190,7 +202,7 @@ export class LocalAgyCli implements AgyCliRunner {
     const rawArgs = buildAgyCliArgs(request)
     const spec = resolveWindowsSpawnSpec(this.executable, rawArgs)
     const workspaceDir = request.bot.workspace?.trim()
-    const cwd = workspaceDir && existsSync(workspaceDir) ? workspaceDir : process.cwd()
+    const cwd = workspaceDir && existsSync(workspaceDir) ? workspaceDir : resolveDefaultBotWorkspace()
     const timeoutMs = request.timeoutMs ?? 30 * 60_000
 
     return new Promise<AgyTurnResult>((resolveFn, rejectFn) => {

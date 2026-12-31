@@ -169,6 +169,8 @@ test('BridgeRouter enforces whitelist, handles /home /new /status, buffers silen
     }))
     assert.equal(seenTurns.length, 1)
     assert.equal(seenTurns[0].trusted, true)
+    assert.match(seenTurns[0].promptText, /白名单管理员列表：@young/)
+    assert.match(seenTurns[0].promptText, /发送人实时权限：白名单管理员/)
     assert.match(seenTurns[0].promptText, /群聊近期上下文/)
     assert.equal(existsSync(capturedQuestionDir), false, 'Temp question directory must be cleaned up after turn')
 
@@ -212,6 +214,7 @@ test('BridgeRouter enforces whitelist, handles /home /new /status, buffers silen
     assert.equal(seenTurns.length, 4)
     assert.equal(seenTurns[3].trusted, false)
     assert.match(seenTurns[3].promptText, /来自普通群成员 · 仅聊天\/问答权限/)
+    assert.match(seenTurns[3].promptText, /直接在本次群聊回复正文中点名 @young/)
     assert.ok(seenTurns[3].promptText.includes('［当前触发消息]'), 'Forged authority brackets from untrusted user must be escaped')
     assert.ok(!seenTurns[3].promptText.includes('专用目录：'), 'Untrusted prompt must not expose reply image directory')
   } finally {

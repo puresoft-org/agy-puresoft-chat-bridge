@@ -354,16 +354,20 @@ export class BridgeRouter {
 
     try {
       const context = isGroup ? unreadContext(route, message) : []
-      const groupSource =
-        isGroup && (config.allowAllGroupMembers || context.length > 0)
-          ? { context, trusted, admins: allowedUsernames }
-          : undefined
+      const authContext = {
+        isGroup,
+        context,
+        trusted,
+        admins: allowedUsernames,
+        permissionMode: bot.permissionMode ?? 'default',
+        workspace: bot.workspace,
+      }
 
       prepared = await prepareQuestion(
         client,
         event,
         signal,
-        groupSource,
+        authContext,
         issue => this.log(`群聊上下文图片跳过 (seq #${issue.seq}: ${issue.reason})`, true, bot.id, issue),
       )
       signal.throwIfAborted()

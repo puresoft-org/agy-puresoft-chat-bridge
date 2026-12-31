@@ -70,6 +70,15 @@ test('buildAgyCliArgs enforces --sandbox and strips elevated permissions for unt
   assert.ok(trustedArgs.includes('conv-123'))
   assert.ok(trustedArgs.includes('D:\\Repo'))
 
+  const autoAdminArgs = buildAgyCliArgs({
+    bot: { ...bot, permissionMode: 'auto', workspace: undefined },
+    conversationId: 'conv-123',
+    questionDir: 'C:\\Temp\\q1',
+    trusted: true,
+  })
+  assert.ok(autoAdminArgs.includes('--mode') && autoAdminArgs.includes('auto'))
+  assert.ok(!autoAdminArgs.includes('--sandbox'), 'Whitelisted admin in auto mode must not be forced into --sandbox')
+
   const untrustedArgs = buildAgyCliArgs({
     bot,
     conversationId: 'conv-123',

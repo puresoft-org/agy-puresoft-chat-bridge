@@ -49,8 +49,8 @@
         </div>
         <small class="field-hint">修改入口名称会通知 Antigravity 更新右侧 Tab 与侧栏入口（如宿主缓存未即时刷新，重启 MCP 服务或重开面板即可）；若需修改聊天内 <code>@Bot</code> 的昵称，请在 Puresoft 客户端的 Bot 管理中修改。</small>
         <label class="field">
-          <span>白名单管理员用户名（多个用逗号分隔，必填）</span>
-          <input id="allowedUsernames" type="text" placeholder="例如：young, alice" autocomplete="off" spellcheck="false">
+          <span>白名单管理员用户名（填 @ 后的登录 username 而非显示昵称，多个用逗号分隔）</span>
+          <input id="allowedUsernames" type="text" placeholder="例如：member2, young" autocomplete="off" spellcheck="false">
         </label>
         <label class="field">
           <span>Antigravity CLI 路径（留空自动探测本机 agy）</span>
@@ -113,7 +113,7 @@
           <select id="botPerm">
             <option value="default">默认（只读/受控）</option>
             <option value="accept-edits">自动接受文件编辑 (accept-edits)</option>
-            <option value="auto">沙箱自动执行 (auto + sandbox)</option>
+            <option value="auto">智能自动执行 (auto)</option>
             <option value="skip-permissions">完全免确认 (skip-permissions)</option>
           </select>
         </label>
